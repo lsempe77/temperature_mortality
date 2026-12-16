@@ -242,5 +242,8 @@ cat("\n")
 cat("================================================================\n")
 cat(sprintf("VALIDATION COMPLETE: %d PASS, %d FLAG\n", PASS, FAIL))
 cat("================================================================\n")
-if (FAIL == 0) cat("All values in plausible ranges.\n")
-else cat("Review flagged items above.\n")
+if (FAIL == 0) {
+  cat("All values in plausible ranges.\n")
+} else {
+  cat("Review flagged items above.\n")
+}
