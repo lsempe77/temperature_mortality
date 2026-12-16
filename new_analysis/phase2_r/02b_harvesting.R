@@ -215,17 +215,21 @@ fit_harvesting_dlnm <- function(data_dt, max_lag, temp_df, lag_df,
       mmt_idx <- which.min(cp_full$allRRfit)
       mmt <- temp_seq[mmt_idx]
       
-      # For each lag horizon, compute cumulative RR
+      # For each lag horizon, refit model with that maxlag and extract cumulative RR.
+      # NOTE: We refit separate models per lag horizon rather than extracting sub-horizons
+      # from a single extended-lag model. This is the standard MCC/Armstrong (2017) approach:
+      # each model's lag structure (ns df) is optimized for its own lag period, avoiding
+      # dilution of lag-specific effects that occurs when long-lag df are spread too thinly.
       for (horizon in lag_horizons) {
-        # Create a cross-basis restricted to this lag horizon (using GLOBAL knots)
+        # Create cross-basis for this specific lag horizon (using GLOBAL knots)
         cb_horizon <- crossbasis(
           daily$tmean,
-          lag = horizon,  # Shorter lag for this horizon
+          lag = horizon,
           argvar = list(fun = "ns", knots = temp_pcts, Boundary.knots = temp_boundary),
           arglag = list(fun = "ns", df = lag_df)
         )
         
-        # Refit model with this shorter lag
+        # Refit model with this lag horizon
         model_horizon <- glm(
           deaths ~ cb_horizon + ns(as.numeric(date), df = 7 * length(unique(format(daily$date, "%Y")))) +
             factor(format(date, "%u")),
@@ -244,13 +248,13 @@ fit_harvesting_dlnm <- function(data_dt, max_lag, temp_df, lag_df,
         )
         
         # Extract coefficients for this cumulative window
-        # Heat effect (P99)
+        # Heat effect (P99) - SE on log-RR scale for meta-analysis
         heat_rr <- cp_horizon$allRRfit[2]  # eval_temps[2] = P99
-        heat_se <- (cp_horizon$allRRhigh[2] - cp_horizon$allRRlow[2]) / (2 * 1.96)
+        heat_se <- (log(cp_horizon$allRRhigh[2]) - log(cp_horizon$allRRlow[2])) / (2 * 1.96)
         
-        # Cold effect (P1)
+        # Cold effect (P1) - SE on log-RR scale for meta-analysis
         cold_rr <- cp_horizon$allRRfit[1]  # eval_temps[1] = P1
-        cold_se <- (cp_horizon$allRRhigh[1] - cp_horizon$allRRlow[1]) / (2 * 1.96)
+        cold_se <- (log(cp_horizon$allRRhigh[1]) - log(cp_horizon$allRRlow[1])) / (2 * 1.96)
         
         # Store for meta-analysis
         horizon_key <- paste0("lag_", horizon)

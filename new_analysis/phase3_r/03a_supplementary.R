@@ -541,16 +541,57 @@ cat("\n  MODEL 2: Apparent temperature\n")
 model2_results <- fit_supplementary_dlnm(data, "apparent_temp")
 
 # Model 3: Dry-bulb + pollution controls (subset of regions with good coverage)
-if (has_pollution && length(pollution_valid_regions) >= 10) {
-  cat("\n  MODEL 3: Dry-bulb + pollution controls\n")
-  model3_results <- fit_supplementary_dlnm(
-    data, "tmean", 
-    control_vars = c("pm25", "o3"),
-    valid_regions_filter = pollution_valid_regions
-  )
+# For pollution: restrict data to the period with CAMS coverage (2022-2024)
+# and run both a period-restricted baseline and pollution-adjusted model
+# for apples-to-apples comparison
+if (has_pollution) {
+  # Find the date range with pollution data
+  poll_dates <- data[!is.na(pm25), .(min_date = min(date), max_date = max(date))]
+  cams_start <- poll_dates$min_date
+  cams_end <- poll_dates$max_date
+  cat(sprintf("\n  CAMS coverage period: %s to %s\n", cams_start, cams_end))
+  
+  # Restrict data to CAMS period
+  data_cams_period <- data[date >= cams_start & date <= cams_end]
+  
+  # Check which regions have good pollution coverage in this restricted period
+  poll_coverage_restricted <- data_cams_period[, .(
+    pm25_coverage = sum(!is.na(pm25)) / .N,
+    o3_coverage = sum(!is.na(o3)) / .N
+  ), by = region_code]
+  poll_coverage_restricted[, min_coverage := pmin(pm25_coverage, o3_coverage)]
+  pollution_valid_restricted <- poll_coverage_restricted[min_coverage >= MIN_POLLUTION_COVERAGE, region_code]
+  
+  cat(sprintf("  Regions with >=%.0f%% pollution coverage in CAMS period: %d/%d\n",
+              MIN_POLLUTION_COVERAGE * 100,
+              length(pollution_valid_restricted),
+              uniqueN(data_cams_period$region_code)))
+  
+  if (length(pollution_valid_restricted) >= 10) {
+    # Model 3a: Period-restricted baseline (same period as pollution data)
+    cat("\n  MODEL 3a: Period-restricted baseline (CAMS period only)\n")
+    model3a_results <- fit_supplementary_dlnm(
+      data_cams_period, "tmean",
+      valid_regions_filter = pollution_valid_restricted
+    )
+    
+    # Model 3: Pollution-adjusted (same period)
+    cat("\n  MODEL 3: Dry-bulb + pollution controls (CAMS period)\n")
+    model3_results <- fit_supplementary_dlnm(
+      data_cams_period, "tmean",
+      control_vars = c("pm25", "o3"),
+      valid_regions_filter = pollution_valid_restricted
+    )
+  } else {
+    model3a_results <- NULL
+    model3_results <- NULL
+    cat("\n  MODEL 3: SKIPPED (insufficient pollution coverage even in CAMS period)\n")
+  }
 } else {
+  model3a_results <- NULL
   model3_results <- NULL
-  cat("\n  MODEL 3: SKIPPED (insufficient pollution data)\n")
+  pollution_valid_restricted <- character(0)
+  cat("\n  MODEL 3: SKIPPED (no pollution data)\n")
 }
 
 # Model 4: Dry-bulb + influenza controls
@@ -617,7 +658,18 @@ if (is_valid_result(model1_results)) {
               model1_results$cold$rr, model1_results$cold$ci_low, model1_results$cold$ci_high))
   
   if (is_valid_result(model2_results)) compare_models(model1_results, model2_results, "Apparent Temperature")
-  if (is_valid_result(model3_results)) compare_models(model1_results, model3_results, "Pollution-Adjusted")
+  
+  # For pollution, compare against the period-restricted baseline (apples-to-apples)
+  if (exists("model3a_results") && is_valid_result(model3a_results) && is_valid_result(model3_results)) {
+    cat("\nPeriod-Restricted Baseline (CAMS period only):\n")
+    cat(sprintf("  Regions: %d\n", model3a_results$n_regions))
+    cat(sprintf("  Heat RR (P99): %.3f (%.3f-%.3f)\n",
+                model3a_results$heat$rr, model3a_results$heat$ci_low, model3a_results$heat$ci_high))
+    cat(sprintf("  Cold RR (P1): %.3f (%.3f-%.3f)\n",
+                model3a_results$cold$rr, model3a_results$cold$ci_low, model3a_results$cold$ci_high))
+    compare_models(model3a_results, model3_results, "Pollution-Adjusted (vs period-restricted baseline)")
+  }
+  
   if (is_valid_result(model4_results)) compare_models(model1_results, model4_results, "Influenza-Adjusted")
 } else {
   cat("\nWARNING: Baseline model failed to produce valid results\n")
@@ -637,11 +689,12 @@ output <- list(
   
   baseline = model1_results,
   apparent_temp = model2_results,
+  pollution_period_baseline = if (exists("model3a_results")) model3a_results else list(),
   pollution_adjusted = model3_results,
   flu_adjusted = model4_results,
   
   metadata = list(
-    pollution_regions = length(pollution_valid_regions),
+    pollution_regions = length(if (exists("pollution_valid_restricted")) pollution_valid_restricted else character(0)),
     min_pollution_coverage = MIN_POLLUTION_COVERAGE
   )
 )

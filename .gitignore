@@ -127,3 +127,15 @@ new_analysis/run_intermediate_batch.ps1
 
 # Local archive of removed files
 _archive/
+
+# ----- Raw SRAG downloads and debug scratch (added 2026-12-16) -----
+new_analysis/phase0_data_prep/downloads/temp_srag/
+04e_std*.txt
+_diagnose_issues.py
+new_analysis/_inspect_json.R
+new_analysis/_supp_log*.txt
+new_analysis/phase0_data_prep/_check*.py
+new_analysis/phase0_data_prep/_check*.txt
+new_analysis/phase0_data_prep/_debug*
+new_analysis/phase0_data_prep/_parquet_out*.txt
+new_analysis/phase0_data_prep/_process_log*.txt

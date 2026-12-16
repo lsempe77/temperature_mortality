@@ -75,6 +75,11 @@ cat("[1] Loading data...\n")
 # ERA5 temperature data (same for both sexes)
 era5_file <- file.path(DATA_DIR, paste0("era5_", EXPOSURE_TYPE, "_daily.parquet"))
 era5 <- as.data.table(read_parquet(era5_file))
+
+# Standardize ERA5 column name to region_code
+region_col_era5 <- paste0(EXPOSURE_TYPE, "_code")
+if (region_col_era5 %in% names(era5)) setnames(era5, region_col_era5, "region_code")
+
 era5[, date := as.character(date)]  # Ensure date is character for merge
 
 # Check if sex-stratified mortality files exist
@@ -204,19 +209,20 @@ fit_sex_dlnm <- function(mort_data, era5_data, sex_label) {
       reg_pcts_vals <- quantile(daily$tmean, probs = c(0.01, 0.99), na.rm = TRUE)
       cp_pcts <- crosspred(cb, model, at = reg_pcts_vals, cumul = TRUE, cen = mmt)
       
-      # Calculate standard errors for filtering
+      # Calculate standard errors on log-RR scale for quality filtering
       rr_p99 <- cp_pcts$allRRfit[2]
       rr_p99_ci <- c(cp_pcts$allRRlow[2], cp_pcts$allRRhigh[2])
-      rr_p99_se <- (rr_p99_ci[2] - rr_p99_ci[1]) / (2 * 1.96)
+      rr_p99_se <- (log(rr_p99_ci[2]) - log(rr_p99_ci[1])) / (2 * 1.96)
       
       rr_p1 <- cp_pcts$allRRfit[1]
       rr_p1_ci <- c(cp_pcts$allRRlow[1], cp_pcts$allRRhigh[1])
-      rr_p1_se <- (rr_p1_ci[2] - rr_p1_ci[1]) / (2 * 1.96)
+      rr_p1_se <- (log(rr_p1_ci[2]) - log(rr_p1_ci[1])) / (2 * 1.96)
       
-      # Quality check
+      # Quality check: vcov positive definite + SE on log-RR scale < 5
       vcov_ok <- all(diag(cb_vcov) > 0) && all(is.finite(cb_vcov)) &&
                  is.finite(rr_p99_se) && is.finite(rr_p1_se) &&
-                 rr_p99_se < 20 && rr_p1_se < 20
+                 rr_p99_se > 0 && rr_p1_se > 0 &&
+                 rr_p99_se < 5 && rr_p1_se < 5
       
       if (vcov_ok) {
         mvmeta_coefs[[length(mvmeta_coefs) + 1]] <- as.vector(cb_coef)
@@ -319,9 +325,9 @@ fit_sex_dlnm <- function(mort_data, era5_data, sex_label) {
     arglag = list(fun = "ns", df = LAG_DF)
   )
   
-  # National percentiles
-  p1 <- quantile(data$tmean, 0.01)
-  p99 <- quantile(data$tmean, 0.99)
+  # Median-of-regional percentiles (consistent with main analysis)
+  p1 <- median(sapply(mvmeta_regions, function(reg) quantile(data[region_code == reg, tmean], 0.01, na.rm = TRUE)))
+  p99 <- median(sapply(mvmeta_regions, function(reg) quantile(data[region_code == reg, tmean], 0.99, na.rm = TRUE)))
   
   cp_pcts <- crosspred(
     cb_pred,

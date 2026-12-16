@@ -179,6 +179,16 @@ cat("\n[4] Running Monte Carlo simulations (N =", N_SIM, ")...\n")
 coef_samples <- mvrnorm(N_SIM, mu = pooled_coef, Sigma = pooled_vcov)
 cat("  Generated", N_SIM, "coefficient samples\n")
 
+# Pre-compute per-region percentile thresholds (matching 01b_attributable_burden.R)
+# These are stored as columns in `data` so they can be used inside the MC function
+data[, `:=`(
+  p1 = quantile(tmean, 0.01, na.rm = TRUE),
+  p2_5 = quantile(tmean, 0.025, na.rm = TRUE),
+  p97_5 = quantile(tmean, 0.975, na.rm = TRUE),
+  p99 = quantile(tmean, 0.99, na.rm = TRUE)
+), by = region_code]
+cat("  Pre-computed per-region percentile thresholds\n")
+
 # Function to calculate burden for one coefficient set
 calc_burden_for_coef <- function(coef_vec, cb_pred, temp_for_pred, mmt, data, n_params) {
   
@@ -217,11 +227,9 @@ calc_burden_for_coef <- function(coef_vec, cb_pred, temp_for_pred, mmt, data, n_
   is_heat <- data$tmean > mmt
   is_cold <- data$tmean < mmt
   
-  # Percentile thresholds (pre-calculated)
-  p1 <- quantile(data$tmean, 0.01)
-  p2_5 <- quantile(data$tmean, 0.025)
-  p97_5 <- quantile(data$tmean, 0.975)
-  p99 <- quantile(data$tmean, 0.99)
+  # Use pre-computed per-region percentile thresholds (stored in data columns)
+  # These are computed once outside this function via `by = region_code`
+  # to match the basic burden script methodology
   
   # Return burden metrics
   list(
@@ -231,11 +239,11 @@ calc_burden_for_coef <- function(coef_vec, cb_pred, temp_for_pred, mmt, data, n_
     heat_an_total = sum(an_vals[is_heat], na.rm = TRUE),
     cold_an_total = sum(an_vals[is_cold], na.rm = TRUE),
     
-    # Extreme thresholds
-    heat_an_97_5 = sum(an_vals[data$tmean > p97_5], na.rm = TRUE),
-    cold_an_2_5 = sum(an_vals[data$tmean < p2_5], na.rm = TRUE),
-    heat_an_99 = sum(an_vals[data$tmean > p99], na.rm = TRUE),
-    cold_an_1 = sum(an_vals[data$tmean < p1], na.rm = TRUE)
+    # Extreme thresholds (using per-region percentiles)
+    heat_an_97_5 = sum(an_vals[data$tmean > data$p97_5], na.rm = TRUE),
+    cold_an_2_5 = sum(an_vals[data$tmean < data$p2_5], na.rm = TRUE),
+    heat_an_99 = sum(an_vals[data$tmean > data$p99], na.rm = TRUE),
+    cold_an_1 = sum(an_vals[data$tmean < data$p1], na.rm = TRUE)
   )
 }
 

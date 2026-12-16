@@ -7,6 +7,7 @@
 # 1. Lag structure (7, 14, 21, 28 days)
 # 2. Spline degrees of freedom (3, 4, 5)
 # 3. Temperature percentile thresholds (P95/P5, P97.5/P2.5, P99/P1)
+# 4. Temporal spline df/year (4, 6, 7, 8, 10, 12)
 #
 # References:
 # - Gasparrini et al. (2015) Lancet - Sensitivity analysis methodology
@@ -38,6 +39,8 @@ BASELINE_LAG_DF <- 4
 
 LAG_OPTIONS <- c(7, 14, 21, 28)
 DF_OPTIONS <- c(3, 4, 5)
+TEMPORAL_DF_OPTIONS <- c(4, 6, 7, 8, 10, 12)
+BASELINE_TEMPORAL_DF <- 7  # Current baseline
 
 # -----------------------------------------------------------------------------
 # 1. Load Data
@@ -107,13 +110,13 @@ cat("  Date range:", as.character(min(data$date)), "to", as.character(max(data$d
 # -----------------------------------------------------------------------------
 # 2. Function to Fit DLNM with Specific Parameters
 # -----------------------------------------------------------------------------
-fit_sensitivity_dlnm <- function(data_dt, max_lag, temp_df, lag_df) {
+fit_sensitivity_dlnm <- function(data_dt, max_lag, temp_df, lag_df, temporal_df_per_year = 7) {
   
   regions <- unique(data_dt$region_code)
   n_regions <- length(regions)
   
-  cat(sprintf("  Fitting %d regions (lag=%d, temp_df=%d, lag_df=%d)...\n", 
-              n_regions, max_lag, temp_df, lag_df))
+  cat(sprintf("  Fitting %d regions (lag=%d, temp_df=%d, lag_df=%d, temporal_df/yr=%d)...\n", 
+              n_regions, max_lag, temp_df, lag_df, temporal_df_per_year))
   
   # Store results
   mvmeta_coefs <- list()
@@ -150,8 +153,9 @@ fit_sensitivity_dlnm <- function(data_dt, max_lag, temp_df, lag_df) {
       )
       
       # Fit GLM
+      n_years_local <- length(unique(format(daily$date, "%Y")))
       model <- glm(
-        deaths ~ cb + ns(as.numeric(date), df = 7 * length(unique(format(daily$date, "%Y")))) +
+        deaths ~ cb + ns(as.numeric(date), df = temporal_df_per_year * n_years_local) +
           factor(format(date, "%u")),
         data = daily,
         family = quasipoisson(link = "log"),
@@ -175,19 +179,20 @@ fit_sensitivity_dlnm <- function(data_dt, max_lag, temp_df, lag_df) {
       reg_pcts_vals <- quantile(daily$tmean, probs = c(0.01, 0.05, 0.95, 0.99), na.rm = TRUE)
       cp_pcts <- crosspred(cb, model, at = reg_pcts_vals, cumul = TRUE, cen = mmt)
       
-      # Calculate standard errors for filtering
+      # Calculate standard errors on log-RR scale for quality filtering
       rr_p99 <- cp_pcts$allRRfit[4]
       rr_p99_ci <- c(cp_pcts$allRRlow[4], cp_pcts$allRRhigh[4])
-      rr_p99_se <- (rr_p99_ci[2] - rr_p99_ci[1]) / (2 * 1.96)
+      rr_p99_se <- (log(rr_p99_ci[2]) - log(rr_p99_ci[1])) / (2 * 1.96)
       
       rr_p1 <- cp_pcts$allRRfit[1]
       rr_p1_ci <- c(cp_pcts$allRRlow[1], cp_pcts$allRRhigh[1])
-      rr_p1_se <- (rr_p1_ci[2] - rr_p1_ci[1]) / (2 * 1.96)
+      rr_p1_se <- (log(rr_p1_ci[2]) - log(rr_p1_ci[1])) / (2 * 1.96)
       
-      # Quality check (including SE filter)
+      # Quality check: vcov positive definite + SE on log-RR scale < 5
       vcov_ok <- all(diag(cb_vcov) > 0) && all(is.finite(cb_vcov)) &&
                  is.finite(rr_p99_se) && is.finite(rr_p1_se) &&
-                 rr_p99_se < 20 && rr_p1_se < 20
+                 rr_p99_se > 0 && rr_p1_se > 0 &&
+                 rr_p99_se < 5 && rr_p1_se < 5
       
       if (vcov_ok) {
         n_params <- length(cb_coef)
@@ -301,17 +306,11 @@ fit_sensitivity_dlnm <- function(data_dt, max_lag, temp_df, lag_df) {
     cen = pooled_mmt
   )
   
-  # Get pooled RRs at key percentiles
-  p1 <- median(sapply(regional_rrs, function(x) quantile(data_dt[region_code == names(regional_rrs)[1], tmean], 0.01)))
-  p5 <- median(sapply(regional_rrs, function(x) quantile(data_dt[region_code == names(regional_rrs)[1], tmean], 0.05)))
-  p95 <- median(sapply(regional_rrs, function(x) quantile(data_dt[region_code == names(regional_rrs)[1], tmean], 0.95)))
-  p99 <- median(sapply(regional_rrs, function(x) quantile(data_dt[region_code == names(regional_rrs)[1], tmean], 0.99)))
-  
-  # Compute national percentiles instead
-  p1 <- quantile(data_dt$tmean, 0.01)
-  p5 <- quantile(data_dt$tmean, 0.05)
-  p95 <- quantile(data_dt$tmean, 0.95)
-  p99 <- quantile(data_dt$tmean, 0.99)
+  # Median-of-regional percentiles (consistent with main analysis)
+  p1 <- median(sapply(mvmeta_regions, function(reg) quantile(data_dt[region_code == reg, tmean], 0.01, na.rm = TRUE)))
+  p5 <- median(sapply(mvmeta_regions, function(reg) quantile(data_dt[region_code == reg, tmean], 0.05, na.rm = TRUE)))
+  p95 <- median(sapply(mvmeta_regions, function(reg) quantile(data_dt[region_code == reg, tmean], 0.95, na.rm = TRUE)))
+  p99 <- median(sapply(mvmeta_regions, function(reg) quantile(data_dt[region_code == reg, tmean], 0.99, na.rm = TRUE)))
   
   cp_pcts <- crosspred(
     cb_pred,
@@ -371,25 +370,30 @@ for (lag in LAG_OPTIONS) {
 
 # -----------------------------------------------------------------------------
 # 4. Degrees of Freedom Sensitivity
+# (Skip for immediate exposure -- manuscript only uses lag_sensitivity from sens_imm)
 # -----------------------------------------------------------------------------
-cat("\n[3] Degrees of freedom sensitivity...\n")
-
 df_results <- list()
 
-for (temp_df in DF_OPTIONS) {
-  for (lag_df in DF_OPTIONS) {
-    cat(sprintf("\n  Testing temp_df = %d, lag_df = %d...\n", temp_df, lag_df))
-    
-    result <- fit_sensitivity_dlnm(data, BASELINE_LAG, temp_df, lag_df)
-    
-    if (!is.null(result)) {
-      df_results[[paste0("temp", temp_df, "_lag", lag_df)]] <- result
-      cat(sprintf("    Heat (P99): RR = %.3f (%.3f-%.3f)\n",
-                  result$rr_p99, result$rr_p99_ci[1], result$rr_p99_ci[2]))
-    } else {
-      cat("    FAILED\n")
+if (EXPOSURE_TYPE != "immediate") {
+  cat("\n[3] Degrees of freedom sensitivity...\n")
+  
+  for (temp_df in DF_OPTIONS) {
+    for (lag_df in DF_OPTIONS) {
+      cat(sprintf("\n  Testing temp_df = %d, lag_df = %d...\n", temp_df, lag_df))
+      
+      result <- fit_sensitivity_dlnm(data, BASELINE_LAG, temp_df, lag_df)
+      
+      if (!is.null(result)) {
+        df_results[[paste0("temp", temp_df, "_lag", lag_df)]] <- result
+        cat(sprintf("    Heat (P99): RR = %.3f (%.3f-%.3f)\n",
+                    result$rr_p99, result$rr_p99_ci[1], result$rr_p99_ci[2]))
+      } else {
+        cat("    FAILED\n")
+      }
     }
   }
+} else {
+  cat("\n[3] Skipping DF sensitivity (not needed for immediate manuscript tables)...\n")
 }
 
 # -----------------------------------------------------------------------------
@@ -422,6 +426,49 @@ for (name in names(df_results)) {
 }
 
 # -----------------------------------------------------------------------------
+# 4b. Temporal Spline df/year Sensitivity
+# (Skip for immediate exposure -- manuscript only uses lag_sensitivity from sens_imm)
+# -----------------------------------------------------------------------------
+temporal_df_results <- list()
+
+if (EXPOSURE_TYPE != "immediate") {
+  cat("\n[4] Temporal spline df/year sensitivity...\n")
+  cat("    Testing:", paste(TEMPORAL_DF_OPTIONS, collapse=", "), "df/year\n")
+  
+  for (tdf in TEMPORAL_DF_OPTIONS) {
+    cat(sprintf("\n  Testing temporal_df_per_year = %d...\n", tdf))
+    
+    result <- fit_sensitivity_dlnm(data, BASELINE_LAG, BASELINE_TEMP_DF, BASELINE_LAG_DF,
+                                    temporal_df_per_year = tdf)
+    
+    if (!is.null(result)) {
+      temporal_df_results[[paste0("temporal_df_", tdf)]] <- result
+      cat(sprintf("    Heat (P99): RR = %.3f (%.3f-%.3f)\n",
+                  result$rr_p99, result$rr_p99_ci[1], result$rr_p99_ci[2]))
+      cat(sprintf("    Cold (P1): RR = %.3f (%.3f-%.3f)\n",
+                  result$rr_p1, result$rr_p1_ci[1], result$rr_p1_ci[2]))
+      cat(sprintf("    I²: %.1f%%\n", result$heterogeneity$I2_percent))
+    } else {
+      cat("    FAILED\n")
+    }
+  }
+  
+  cat("\n--- TEMPORAL DF/YEAR ---\n")
+  cat(sprintf("%-20s %15s %15s %10s\n", "Specification", "Heat RR (P99)", "Cold RR (P1)", "I² (%)"))
+  cat(strrep("-", 65), "\n")
+  
+  for (name in names(temporal_df_results)) {
+    r <- temporal_df_results[[name]]
+    cat(sprintf("%-20s %7.3f (%.3f-%.3f) %7.3f (%.3f-%.3f) %8.1f\n",
+                name, r$rr_p99, r$rr_p99_ci[1], r$rr_p99_ci[2],
+                r$rr_p1, r$rr_p1_ci[1], r$rr_p1_ci[2],
+                r$heterogeneity$I2_percent))
+  }
+} else {
+  cat("\n[4] Skipping temporal DF sensitivity (not needed for immediate manuscript tables)...\n")
+}
+
+# -----------------------------------------------------------------------------
 # 6. Save Results
 # -----------------------------------------------------------------------------
 cat("\n[6] Saving results...\n")
@@ -433,11 +480,13 @@ output <- list(
   baseline_spec = list(
     max_lag = BASELINE_LAG,
     temp_df = BASELINE_TEMP_DF,
-    lag_df = BASELINE_LAG_DF
+    lag_df = BASELINE_LAG_DF,
+    temporal_df_per_year = BASELINE_TEMPORAL_DF
   ),
   
   lag_sensitivity = lag_results,
-  df_sensitivity = df_results
+  df_sensitivity = df_results,
+  temporal_df_sensitivity = temporal_df_results
 )
 
 output_file <- file.path(OUTPUT_DIR, paste0("sensitivity_r_", EXPOSURE_TYPE, ".json"))

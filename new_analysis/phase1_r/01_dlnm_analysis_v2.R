@@ -90,9 +90,10 @@ cat("  After removing NAs:", nrow(data), "rows\n")
 # -----------------------------------------------------------------------------
 # Following Gasparrini et al. (2015) Lancet methodology
 MAX_LAG <- 21      # 21 days for lag (standard for temperature-mortality)
-TEMP_DF <- 4       # df for temperature variable spline
+TEMP_DF <- 4       # df for temperature variable spline (implied by 3 internal knots below)
 LAG_DF <- 4        # df for lag spline
 # Total parameters: TEMP_DF * LAG_DF = 16
+# Note: TEMP_DF is not passed to crossbasis(); the 4 df come from 3 knots at P10/P75/P90
 
 # Global temperature percentiles for knots (3 internal knots for df=4)
 temp_all <- data$tmean
@@ -313,12 +314,9 @@ if (mvmeta_count >= 10) {
     cat("  Converged:", mv_fit$converged, "\n")
     cat("  Pooled coef range:", round(min(pooled_coef), 4), "to", round(max(pooled_coef), 4), "\n")
     
-    # Get median MMT from valid regions
-    mmts <- sapply(all_results[sapply(all_results, function(x) x$status == "success" && x$include_mvmeta)], function(x) x$mmt)
-    pooled_mmt <- median(mmts, na.rm = TRUE)
-    
-    # Create pooled predictions
-    temp_seq <- seq(temp_boundary[1], temp_boundary[2], length.out = 100)
+    # Find pooled MMT by minimizing the pooled exposure-response curve
+    # (standard Gasparrini approach: center at median, find minimum, re-center)
+    temp_seq <- seq(temp_boundary[1], temp_boundary[2], length.out = 200)
     
     # Create prediction cross-basis
     cb_pred <- crossbasis(
@@ -328,7 +326,35 @@ if (mvmeta_count >= 10) {
       arglag = list(fun = "ns", df = LAG_DF)
     )
     
-    # Pooled crosspred
+    # Initial prediction centered at median temperature
+    init_cen <- median(temp_all, na.rm = TRUE)
+    cp_init <- crosspred(
+      cb_pred,
+      coef = pooled_coef,
+      vcov = pooled_vcov,
+      model.link = "log",
+      at = temp_seq,
+      cen = init_cen
+    )
+    pooled_mmt <- temp_seq[which.min(cp_init$allRRfit)]
+    cat("  Pooled MMT (minimizing pooled curve):", round(pooled_mmt, 1), "°C\n")
+    
+    # Also report median of region MMTs for comparison
+    mmts <- sapply(all_results[sapply(all_results, function(x) x$status == "success" && x$include_mvmeta)], function(x) x$mmt)
+    cat("  Median of region MMTs:", round(median(mmts, na.rm = TRUE), 1), "°C\n")
+    
+    # Re-create predictions centered at the proper pooled MMT
+    # Use a finer grid for final predictions
+    temp_seq <- seq(temp_boundary[1], temp_boundary[2], length.out = 100)
+    
+    cb_pred <- crossbasis(
+      temp_seq,
+      lag = MAX_LAG,
+      argvar = list(fun = "ns", knots = temp_pcts, Boundary.knots = temp_boundary),
+      arglag = list(fun = "ns", df = LAG_DF)
+    )
+    
+    # Pooled crosspred centered at proper MMT
     cp_pooled <- crosspred(
       cb_pred,
       coef = pooled_coef,
@@ -364,10 +390,11 @@ if (mvmeta_count >= 10) {
     qstat_from_qtest <- tryCatch({
       q <- qtest(mv_fit)
       # qtest returns vectors: Q, df, pvalue for each parameter + overall
-      # The first element is the overall test statistic
-      overall_Q <- if ("Q" %in% names(q) && length(q$Q) >= 1) q$Q[1] else NA
-      overall_df <- if ("df" %in% names(q) && length(q$df) >= 1) q$df[1] else NA
-      overall_pvalue <- if ("pvalue" %in% names(q) && length(q$pvalue) >= 1) q$pvalue[1] else NA
+      # The LAST element is the overall multivariate test statistic
+      n_q <- length(q$Q)
+      overall_Q <- if ("Q" %in% names(q) && n_q >= 1) q$Q[n_q] else NA
+      overall_df <- if ("df" %in% names(q) && n_q >= 1) q$df[n_q] else NA
+      overall_pvalue <- if ("pvalue" %in% names(q) && n_q >= 1) q$pvalue[n_q] else NA
       
       list(Q = overall_Q, df = overall_df, pvalue = overall_pvalue)
     }, error = function(e) NULL)
@@ -497,6 +524,114 @@ if (mvmeta_count >= 10) {
       )
     )
     
+    # --- Prediction intervals (PI) ---
+    # PIs account for between-study heterogeneity (tau²) in addition to sampling error
+    # PI = pooled_estimate ± t_{k-p, 0.975} * sqrt(SE² + tau²)
+    cat("\n  Computing prediction intervals...\n")
+    tryCatch({
+      # Get Psi (between-study variance matrix) from mixmeta
+      psi_mat <- mv_fit$Psi
+      
+      # We already have crosspred results at P1 and P99 from cp_pooled_pcts
+      # CI SE can be derived from confidence interval bounds
+      log_rr_p1  <- log(cp_pooled_pcts$allRRfit[1])
+      log_rr_p99 <- log(cp_pooled_pcts$allRRfit[5])
+      ci_se_p1   <- (log(cp_pooled_pcts$allRRhigh[1]) - log(cp_pooled_pcts$allRRlow[1])) / (2 * 1.96)
+      ci_se_p99  <- (log(cp_pooled_pcts$allRRhigh[5]) - log(cp_pooled_pcts$allRRlow[5])) / (2 * 1.96)
+      
+      # Between-study variance contribution for cumulative predictions
+      # For the cumulative (overall) effect, the cross-basis design vector is:
+      # x_cumul = (onebasis(t) - onebasis(mmt)) ⊗ 1_lag  (Kronecker product)
+      # But mixmeta pools the combined cross-basis coefficients, so we need
+      # the design vectors in the same parameterization.
+      # 
+      # However, crosspred already handles the cross-basis internally.
+      # For PI, we need: Var_PI = Var_CI + x' Psi x
+      # where x is the cumulative design vector.
+      #
+      # Since Psi is in the space of the full cross-basis (n_params),
+      # and the cumulative effect design vector has the same dimension,
+      # we extract it from the crosspred internals.
+      
+      # The design matrix for crosspred at P1 and P99 (cumulative over lag)
+      # is stored in the basis attribute. Use onebasis for temperature part
+      # and sum over lag dimension (which gives rowSums of the Kronecker).
+      
+      # Temperature basis at P1, P99, and MMT
+      ob_pcts <- onebasis(c(pooled_pcts$p1, pooled_pcts$p99), fun = "ns",
+                          knots = temp_pcts, Boundary.knots = temp_boundary)
+      ob_mmt  <- onebasis(pooled_mmt, fun = "ns",
+                          knots = temp_pcts, Boundary.knots = temp_boundary)
+      
+      # Centered temperature basis
+      X_temp_p1  <- as.numeric(ob_pcts[1, ]) - as.numeric(ob_mmt)
+      X_temp_p99 <- as.numeric(ob_pcts[2, ]) - as.numeric(ob_mmt)
+      
+      # Lag basis summed (for cumulative effect)
+      # The lag basis at lag 0:MAX_LAG, summed across lags
+      lag_seq <- 0:MAX_LAG
+      ob_lag <- onebasis(lag_seq, fun = "ns", df = LAG_DF)
+      lag_sum <- colSums(ob_lag)  # sum over all lags
+      
+      # Full cumulative design vector = Kronecker product of temp and lag sums
+      # dlnm orders coefficients as v1.l1, v1.l2, ..., v1.lk, v2.l1, ...
+      # (lag basis varies fastest within each temperature basis)
+      # So the correct Kronecker product is: kronecker(X_temp, lag_sum)
+      n_temp_basis <- ncol(ob_pcts)
+      n_lag_basis  <- ncol(ob_lag)
+      
+      x_cumul_p1  <- as.vector(kronecker(X_temp_p1, lag_sum))
+      x_cumul_p99 <- as.vector(kronecker(X_temp_p99, lag_sum))
+      
+      # Between-study variance contribution
+      if (!is.null(psi_mat) && is.matrix(psi_mat) && 
+          nrow(psi_mat) == length(x_cumul_p1)) {
+        tau2_p1  <- as.numeric(t(x_cumul_p1)  %*% psi_mat %*% x_cumul_p1)
+        tau2_p99 <- as.numeric(t(x_cumul_p99) %*% psi_mat %*% x_cumul_p99)
+      } else {
+        # Fallback: use mean tau²
+        tau2_p1  <- tau2_info$tau2_mean * sum(x_cumul_p1^2)
+        tau2_p99 <- tau2_info$tau2_mean * sum(x_cumul_p99^2)
+      }
+      
+      # Degrees of freedom for t-distribution
+      k <- mvmeta_count
+      p <- length(pooled_coef)
+      pi_df <- max(k - p, 1)
+      t_crit <- qt(0.975, df = pi_df)
+      
+      # Prediction interval SE = sqrt(CI_SE² + tau²_contribution)
+      pi_se_p1  <- sqrt(ci_se_p1^2  + max(0, tau2_p1))
+      pi_se_p99 <- sqrt(ci_se_p99^2 + max(0, tau2_p99))
+      
+      # PI bounds on RR scale
+      pi_heat_p99_lo <- exp(log_rr_p99 - t_crit * pi_se_p99)
+      pi_heat_p99_hi <- exp(log_rr_p99 + t_crit * pi_se_p99)
+      pi_cold_p1_lo  <- exp(log_rr_p1  - t_crit * pi_se_p1)
+      pi_cold_p1_hi  <- exp(log_rr_p1  + t_crit * pi_se_p1)
+      
+      pooled_result$pi_heat_p99 <- list(
+        lo = pi_heat_p99_lo,
+        hi = pi_heat_p99_hi,
+        df = pi_df,
+        tau2_contribution = tau2_p99
+      )
+      pooled_result$pi_cold_p1 <- list(
+        lo = pi_cold_p1_lo,
+        hi = pi_cold_p1_hi,
+        df = pi_df,
+        tau2_contribution = tau2_p1
+      )
+      
+      cat("  Heat P99 95% PI:", round(pi_heat_p99_lo, 2), "–", round(pi_heat_p99_hi, 2), "\n")
+      cat("  Cold P1  95% PI:", round(pi_cold_p1_lo, 2), "–", round(pi_cold_p1_hi, 2), "\n")
+      cat("  PI df:", pi_df, ", t-crit:", round(t_crit, 3), "\n")
+    }, error = function(e) {
+      cat("  WARNING: Could not compute prediction intervals:", conditionMessage(e), "\n")
+      pooled_result$pi_heat_p99 <<- list(lo = NA, hi = NA, df = NA, tau2_contribution = NA)
+      pooled_result$pi_cold_p1 <<- list(lo = NA, hi = NA, df = NA, tau2_contribution = NA)
+    })
+    
     cat("\n=== POOLED RESULTS ===\n")
     cat("Heat (P99):", round(pooled_result$rr_heat_p99$rr, 3), 
         "(", round(pooled_result$rr_heat_p99$rr_lo, 3), "-", 
@@ -560,6 +695,8 @@ output <- list(
     temp_boundary = as.vector(temp_boundary),
     temp_knots = as.vector(temp_pcts)
   ),
+  temp_range = list(min = round(min(temp_all, na.rm = TRUE), 1),
+                    max = round(max(temp_all, na.rm = TRUE), 1)),
   n_regions_total = n_regions,
   n_regions_success = success_count,
   n_regions_mvmeta = mvmeta_count,

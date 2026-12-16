@@ -178,19 +178,20 @@ for (i in seq_along(regions)) {
     reg_pcts_vals <- quantile(daily$tmean, probs = c(0.01, 0.99), na.rm = TRUE)
     cp_pcts <- crosspred(cb, model, at = reg_pcts_vals, cumul = TRUE, cen = mmt)
     
-    # Calculate standard errors for filtering
+    # Calculate standard errors on log-RR scale for meta-regression
     rr_p99 <- cp_pcts$allRRfit[2]
     rr_p99_ci <- c(cp_pcts$allRRlow[2], cp_pcts$allRRhigh[2])
-    rr_p99_se <- (rr_p99_ci[2] - rr_p99_ci[1]) / (2 * 1.96)
+    rr_p99_se <- (log(rr_p99_ci[2]) - log(rr_p99_ci[1])) / (2 * 1.96)
     
     rr_p1 <- cp_pcts$allRRfit[1]
     rr_p1_ci <- c(cp_pcts$allRRlow[1], cp_pcts$allRRhigh[1])
-    rr_p1_se <- (rr_p1_ci[2] - rr_p1_ci[1]) / (2 * 1.96)
+    rr_p1_se <- (log(rr_p1_ci[2]) - log(rr_p1_ci[1])) / (2 * 1.96)
     
-    # Quality check
+    # Quality check: vcov positive definite + SE on log-RR scale < 5
     vcov_ok <- all(diag(cb_vcov) > 0) && all(is.finite(cb_vcov)) &&
                is.finite(rr_p99_se) && is.finite(rr_p1_se) &&
-               rr_p99_se < 20 && rr_p1_se < 20
+               rr_p99_se > 0 && rr_p1_se > 0 &&
+               rr_p99_se < 5 && rr_p1_se < 5
     
     if (vcov_ok) {
       mvmeta_coefs[[length(mvmeta_coefs) + 1]] <- as.vector(cb_coef)

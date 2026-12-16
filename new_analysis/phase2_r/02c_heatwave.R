@@ -118,7 +118,8 @@ cat("  Regions:", uniqueN(data$region_code), "\n")
 cat("  Date range:", as.character(min(data$date)), "to", as.character(max(data$date)), "\n")
 cat("  GLOBAL knots (P10/P75/P90):", round(temp_pcts_knots, 1), "\n")
 cat("  Boundary knots:", temp_boundary, "\n")
-cat("  Temperature P95 (heatwave threshold):", round(temp_pcts["95%"], 2), "°C\n")
+cat("  Temperature P95 (global, for reference):", round(temp_pcts["95%"], 2), "°C\n")
+cat("  NOTE: Heatwave thresholds are computed per-region (region-specific P95)\n")
 
 # -----------------------------------------------------------------------------
 # 2. Identify Heatwaves
@@ -147,9 +148,15 @@ identify_heatwaves <- function(temp_vector, threshold, min_days) {
   return(as.integer(heatwave_indicator))
 }
 
-# Add heatwave indicator for each region
-data[, heatwave := identify_heatwaves(tmean, temp_pcts["95%"], MIN_HEATWAVE_DAYS), 
+# Add heatwave indicator for each region using REGION-SPECIFIC P95 thresholds.
+# Using a single global P95 would misclassify events in regions with different
+# climatic baselines (e.g., tropical north vs temperate south).
+data[, p95_region := quantile(tmean, 0.95, na.rm = TRUE), by = region_code]
+data[, heatwave := identify_heatwaves(tmean, p95_region[1], MIN_HEATWAVE_DAYS), 
      by = region_code]
+
+cat(sprintf("  Region-specific P95 range: %.1f - %.1f °C\n",
+            min(data$p95_region), max(data$p95_region)))
 
 n_heatwave_days <- sum(data$heatwave)
 pct_heatwave <- 100 * n_heatwave_days / nrow(data)
@@ -264,7 +271,7 @@ fit_heatwave_dlnm <- function(data_dt, max_lag, temp_df, lag_df) {
       "success"
       
     }, error = function(e) {
-      n_errors <- n_errors + 1
+      n_errors <<- n_errors + 1
       "error"
     })
   }

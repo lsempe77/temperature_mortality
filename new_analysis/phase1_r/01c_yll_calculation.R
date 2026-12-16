@@ -8,7 +8,7 @@
 #
 # For elderly population, we use:
 # 1. IBGE Brazilian life tables (age-specific)
-# 2. Assumed age distribution for elderly (60-69: 50%, 70-79: 35%, 80+: 15%)
+# 2. Assumed age distribution for elderly (7-group: 60-64 to 90+)
 # 3. Calculate weighted average YLL per death
 #
 # References:
@@ -68,13 +68,11 @@ if (file.exists(lt_file)) {
     life_table <- fread(lt_file_alt)
     cat("  Loaded IBGE combined life tables\n")
   } else {
-    # Create WHO GBD 2019 reference fallback
-    cat("  WARNING: Using WHO GBD 2019 reference (fallback)\n")
-    life_table <- data.table(
-      age = seq(0, 95, by = 5),
-      ex_mean = c(88.9, 84.0, 79.0, 74.1, 69.1, 64.1, 59.2, 54.2, 49.3, 44.4,
-                  39.5, 34.7, 30.0, 25.5, 21.2, 17.2, 13.6, 10.5, 7.9, 5.8)
-    )
+    # No IBGE life tables found — abort rather than silently using a generic reference.
+    # The WHO GBD 2019 reference can differ substantially from Brazilian-specific tables.
+    stop("IBGE life table files not found in ", normalizePath(DATA_DIR, mustWork = FALSE),
+         "\n  Expected: yll_lookup_by_age.csv or ibge_life_tables_combined.csv",
+         "\n  Run phase0 data preparation first to generate life tables.")
   }
 }
 
@@ -114,7 +112,11 @@ cat("    90 years:", round(le_90, 1), "years\n")
 cat("\n[2] Setting up age distribution...\n")
 
 # Assumed age distribution for elderly deaths in Brazil (based on literature)
-# More refined distribution based on typical patterns
+# LIMITATION: These weights are assumed, not empirically derived from SIM data.
+# Ideally, the actual age-at-death distribution from SIM microdata (DO files)
+# should be used. However, for temperature-attributable deaths specifically,
+# the age distribution may differ from all-cause elderly deaths. These weights
+# approximate the typical Brazilian elderly mortality pattern.
 age_dist <- data.table(
   age_group = c("60-64", "65-69", "70-74", "75-79", "80-84", "85-89", "90+"),
   mid_age = c(62, 67, 72, 77, 82, 87, 92),
@@ -161,7 +163,7 @@ cat("    Cold:", format(round(total_cold_an), big.mark = ","), "\n")
 cat("    Total:", format(round(total_an), big.mark = ","), "\n")
 
 # -----------------------------------------------------------------------------
-# 4. Calculate YLL
+# 4. Calculate YLL (with MC uncertainty propagation)
 # -----------------------------------------------------------------------------
 cat("\n[4] Calculating Years of Life Lost...\n")
 
@@ -174,6 +176,47 @@ yll_total_weighted <- total_an * weighted_avg_le
 yll_heat_median <- total_heat_an * median_elderly_le
 yll_cold_median <- total_cold_an * median_elderly_le
 yll_total_median <- total_an * median_elderly_le
+
+# MC uncertainty propagation: load MC results if available
+mc_burden_file <- file.path(BURDEN_DIR, paste0("attributable_burden_mc_", EXPOSURE_TYPE, "_summary.csv"))
+has_mc <- file.exists(mc_burden_file)
+
+if (has_mc) {
+  cat("  Loading MC burden results for uncertainty propagation...\n")
+  mc_summary <- fread(mc_burden_file)
+  
+  # Extract CI bounds for heat, cold, total (rows 1,2,3 = heat_total, cold_total, total)
+  mc_heat <- mc_summary[metric == "heat_total"]
+  mc_cold <- mc_summary[metric == "cold_total"]
+  mc_total <- mc_summary[metric == "total"]
+  
+  # YLL CI = burden CI × weighted_avg_le
+  yll_heat_ci_lo <- mc_heat$ci_lo * weighted_avg_le
+  yll_heat_ci_hi <- mc_heat$ci_hi * weighted_avg_le
+  yll_cold_ci_lo <- mc_cold$ci_lo * weighted_avg_le
+  yll_cold_ci_hi <- mc_cold$ci_hi * weighted_avg_le
+  yll_total_ci_lo <- mc_total$ci_lo * weighted_avg_le
+  yll_total_ci_hi <- mc_total$ci_hi * weighted_avg_le
+  
+  # Annual CI
+  annual_yll_heat_ci_lo <- mc_heat$annual_ci_lo * weighted_avg_le
+  annual_yll_heat_ci_hi <- mc_heat$annual_ci_hi * weighted_avg_le
+  annual_yll_cold_ci_lo <- mc_cold$annual_ci_lo * weighted_avg_le
+  annual_yll_cold_ci_hi <- mc_cold$annual_ci_hi * weighted_avg_le
+  annual_yll_total_ci_lo <- mc_total$annual_ci_lo * weighted_avg_le
+  annual_yll_total_ci_hi <- mc_total$annual_ci_hi * weighted_avg_le
+  
+  cat("  MC uncertainty propagated to YLL estimates\n")
+} else {
+  cat("  WARNING: No MC burden results found; YLL CIs not available\n")
+  cat("    Run 01b_attributable_burden_mc.R first for uncertainty estimates\n")
+  yll_heat_ci_lo <- yll_heat_ci_hi <- NA
+  yll_cold_ci_lo <- yll_cold_ci_hi <- NA
+  yll_total_ci_lo <- yll_total_ci_hi <- NA
+  annual_yll_heat_ci_lo <- annual_yll_heat_ci_hi <- NA
+  annual_yll_cold_ci_lo <- annual_yll_cold_ci_hi <- NA
+  annual_yll_total_ci_lo <- annual_yll_total_ci_hi <- NA
+}
 
 # Annual rates
 annual_yll_heat <- yll_heat_weighted / n_years
@@ -239,9 +282,18 @@ cat("Weighted average LE for elderly:", round(weighted_avg_le, 2), "years\n")
 cat("Study period:", round(n_years, 1), "years\n")
 
 cat("\n--- TOTAL YLL (Weighted Age Distribution) ---\n")
-cat("Heat YLL:", format(round(yll_heat_weighted), big.mark = ","), "\n")
-cat("Cold YLL:", format(round(yll_cold_weighted), big.mark = ","), "\n")
-cat("Total YLL:", format(round(yll_total_weighted), big.mark = ","), "\n")
+cat("Heat YLL:", format(round(yll_heat_weighted), big.mark = ","))
+if (has_mc) cat(sprintf(" (95%% CI: %s - %s)", 
+    format(round(yll_heat_ci_lo), big.mark = ","), format(round(yll_heat_ci_hi), big.mark = ",")))
+cat("\n")
+cat("Cold YLL:", format(round(yll_cold_weighted), big.mark = ","))
+if (has_mc) cat(sprintf(" (95%% CI: %s - %s)", 
+    format(round(yll_cold_ci_lo), big.mark = ","), format(round(yll_cold_ci_hi), big.mark = ",")))
+cat("\n")
+cat("Total YLL:", format(round(yll_total_weighted), big.mark = ","))
+if (has_mc) cat(sprintf(" (95%% CI: %s - %s)", 
+    format(round(yll_total_ci_lo), big.mark = ","), format(round(yll_total_ci_hi), big.mark = ",")))
+cat("\n")
 
 cat("\n--- ANNUAL YLL ---\n")
 cat("Heat YLL/year:", format(round(annual_yll_heat), big.mark = ","), "\n")
@@ -300,10 +352,26 @@ output <- list(
     yll_cold = yll_cold_weighted,
     yll_total = yll_total_weighted,
     
+    # YLL 95% CIs from MC propagation
+    yll_heat_ci_lo = yll_heat_ci_lo,
+    yll_heat_ci_hi = yll_heat_ci_hi,
+    yll_cold_ci_lo = yll_cold_ci_lo,
+    yll_cold_ci_hi = yll_cold_ci_hi,
+    yll_total_ci_lo = yll_total_ci_lo,
+    yll_total_ci_hi = yll_total_ci_hi,
+    
     # Annual YLL
     annual_yll_heat = annual_yll_heat,
     annual_yll_cold = annual_yll_cold,
     annual_yll_total = annual_yll_total,
+    
+    # Annual YLL CIs
+    annual_yll_heat_ci_lo = annual_yll_heat_ci_lo,
+    annual_yll_heat_ci_hi = annual_yll_heat_ci_hi,
+    annual_yll_cold_ci_lo = annual_yll_cold_ci_lo,
+    annual_yll_cold_ci_hi = annual_yll_cold_ci_hi,
+    annual_yll_total_ci_lo = annual_yll_total_ci_lo,
+    annual_yll_total_ci_hi = annual_yll_total_ci_hi,
     
     # YLL rates per 100k
     yll_rate_heat_per_100k = yll_rate_heat,

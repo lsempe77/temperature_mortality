@@ -128,9 +128,11 @@ cat("\n[2] Fitting per-region sex-specific DLNMs...\n")
 
 fit_region_sex_dlnm <- function(mort_file, sex_label, era5_dt) {
   
-  cat(sprintf("\n  --- %s ---\n", sex_label))
+  cat(sprintf("\n  --- %s ---\n", sex_label)); flush(stdout())
   
+  cat("    Reading mortality file...\n"); flush(stdout())
   mort <- as.data.table(read_parquet(mort_file))
+  cat(sprintf("    Mortality rows: %d\n", nrow(mort))); flush(stdout())
   mort[, date := as.character(as.Date(date))]
   
   # Standardize region column
@@ -140,11 +142,13 @@ fit_region_sex_dlnm <- function(mort_file, sex_label, era5_dt) {
   }
   
   # Merge
+  cat("    Merging with ERA5...\n"); flush(stdout())
   setkey(mort, region_code, date)
   era5_copy <- copy(era5_dt)
   setkey(era5_copy, region_code, date)
   data <- merge(mort, era5_copy, by = c("region_code", "date"))
   data[, date := as.Date(date)]
+  cat(sprintf("    Merged rows: %d\n", nrow(data))); flush(stdout())
   
   # Working variables
   if (!"deaths" %in% names(data)) {
@@ -157,13 +161,14 @@ fit_region_sex_dlnm <- function(mort_file, sex_label, era5_dt) {
   
   regions <- unique(data$region_code)
   n_regions <- length(regions)
+  cat(sprintf("    Regions to fit: %d\n", n_regions)); flush(stdout())
   
   # Storage for per-region results
   region_results <- list()
   
   for (i in seq_along(regions)) {
     reg <- regions[i]
-    if (i %% 50 == 0) cat(sprintf("    Progress: %d/%d\n", i, n_regions))
+    if (i %% 50 == 0 || i == 1) { cat(sprintf("    Progress: %d/%d\n", i, n_regions)); flush(stdout()) }
     
     daily <- data[region_code == reg][order(date)]
     if (nrow(daily) < 365) next
@@ -207,7 +212,9 @@ fit_region_sex_dlnm <- function(mort_file, sex_label, era5_dt) {
       rr_p1_ci  <- c(cp_pcts$allRRlow[1], cp_pcts$allRRhigh[1])
       se_p1     <- (log(rr_p1_ci[2]) - log(rr_p1_ci[1])) / (2 * 1.96)
       
-      # Quality check
+      # Quality check: SE on log-RR scale < 5
+      # Note: no cb_vcov diagonal check here — this script uses per-region
+      # RR + SE for meta-regression, not coefficient-level pooling
       ok <- is.finite(se_p99) && is.finite(se_p1) && se_p99 < 5 && se_p1 < 5 &&
             se_p99 > 0 && se_p1 > 0
       
@@ -260,11 +267,30 @@ cat(sprintf("\n  Stacked dataset: %d rows (%d male + %d female)\n",
 # -----------------------------------------------------------------------------
 cat("\n[3] Merging covariates...\n")
 
-# Merge HDI + macro_region from regional_covariates
-stacked <- merge(stacked, reg_covariates[, .(region_code, hdi, macro_region, urban_pct,
-                                              gdp_per_capita_brl, hospital_beds_per_1000,
-                                              mean_temp_annual)],
-                 by = "region_code", all.x = TRUE)
+# regional_covariates.csv uses intermediate-level codes.  When running at the
+# immediate level we need a bridge: immediate_code -> intermediate_code.
+if (EXPOSURE_TYPE == "immediate") {
+  map_file <- file.path(DATA_DIR, "municipality_to_all_regions_map.csv")
+  region_map <- fread(map_file)
+  # Build unique immediate -> intermediate lookup
+  imm_to_int <- unique(region_map[, .(immediate_code, intermediate_code)])
+  # Merge intermediate_code onto stacked via region_code == immediate_code
+  stacked[, immediate_code := region_code]
+  stacked <- merge(stacked, imm_to_int, by = "immediate_code", all.x = TRUE)
+  # Merge regional covariates via intermediate_code
+  stacked <- merge(stacked, reg_covariates[, .(region_code, hdi, macro_region, urban_pct,
+                                                gdp_per_capita_brl, hospital_beds_per_1000,
+                                                mean_temp_annual)],
+                   by.x = "intermediate_code", by.y = "region_code", all.x = TRUE)
+  stacked[, c("immediate_code", "intermediate_code") := NULL]
+  cat(sprintf("  Bridged %d immediate regions to intermediate covariates\n", nrow(stacked)))
+} else {
+  # Intermediate level: direct merge
+  stacked <- merge(stacked, reg_covariates[, .(region_code, hdi, macro_region, urban_pct,
+                                                gdp_per_capita_brl, hospital_beds_per_1000,
+                                                mean_temp_annual)],
+                   by = "region_code", all.x = TRUE)
+}
 
 # Merge GDP per capita from SES covariates (more granular)
 stacked <- merge(stacked, ses_covariates[, .(region_code, gdp_per_capita, urbanization_rate)],
